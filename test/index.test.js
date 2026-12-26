@@ -173,6 +173,79 @@ test("secrets are stripped from saved files", async () => {
   assert.match(saved, /key=%5BREDACTED%5D/);
 });
 
+test("a greedy redact pattern stays inside its string", async () => {
+  const dir = tempDir();
+  const real = fakeFetch(() => Response.json({ id: "internal-abc", text: "hi" }));
+  const tape = tapeFetch({ dir, fetch: real, redact: [/internal-\S+/] });
+  await post(tape, { user: "internal-abc", prompt: "one" });
+  await post(tape, { user: "internal-abc", prompt: "two" });
+  assert.equal(real.calls.length, 2);
+  const replayed = await post(tape, { user: "internal-abc", prompt: "one" });
+  assert.equal(real.calls.length, 2);
+  assert.deepEqual(await replayed.json(), { id: "[REDACTED]", text: "hi" });
+});
+
+test("a redact string with quotes and newlines is stripped from JSON", async () => {
+  const dir = tempDir();
+  const secret = 'pa"ss\nword';
+  await post(tapeFetch({ dir, fetch: fakeFetch(() => sseResponse([JSON.stringify({ echo: secret })])), redact: [secret] }), { note: secret }).then((r) => r.text());
+  const saved = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]), "utf8"));
+  assert.equal(saved.request.body.note, "[REDACTED]");
+  assert.equal(saved.response.chunks[0].text, 'data: {"echo":"[REDACTED]"}\n\n');
+});
+
+test("binary responses survive recording and replay", async () => {
+  const dir = tempDir();
+  const bytes = [0xff, 0xfb, 0x90, 0x00, 0x80];
+  const real = fakeFetch(() => new Response(new Uint8Array(bytes), { headers: { "content-type": "audio/mpeg" } }));
+  const tape = tapeFetch({ dir, fetch: real });
+  for (let run = 0; run < 2; run++) {
+    assert.deepEqual([...new Uint8Array(await (await post(tape, { input: "hi" })).arrayBuffer())], bytes);
+  }
+  assert.equal(real.calls.length, 1);
+});
+
+test("Request objects and async iterable bodies reach the API intact", async () => {
+  const echo = fakeFetch(async (input, init) => new Response(await new Request(input, init).text()));
+  const tape = tapeFetch({ dir: tempDir(), fetch: echo });
+  const viaRequest = await tape(new Request(URL_, { method: "POST", body: '{"a":1}' }));
+  assert.equal(await viaRequest.text(), '{"a":1}');
+  async function* body() {
+    yield new TextEncoder().encode('{"b":2}');
+  }
+  const viaIterable = await tape(URL_, { method: "POST", body: body(), duplex: "half" });
+  assert.equal(await viaIterable.text(), '{"b":2}');
+});
+
+test("FormData uploads replay despite their random boundary", async () => {
+  const real = fakeFetch();
+  const tape = tapeFetch({ dir: tempDir(), fetch: real });
+  const upload = (content) => {
+    const form = new FormData();
+    form.set("file", new File([content], "a.txt"));
+    return tape(URL_, { method: "POST", body: form });
+  };
+  await upload("one");
+  await upload("one");
+  assert.equal(real.calls.length, 1);
+  await upload("two");
+  assert.equal(real.calls.length, 2);
+});
+
+test("the mismatch message shows a change late in a long prompt", async () => {
+  const dir = tempDir();
+  const long = "You are a helpful assistant that answers questions about cats and dogs. ";
+  await post(tapeFetch({ dir, fetch: fakeFetch() }), { system: `${long}Be brief.` });
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const { error } = await (await post(tapeFetch({ dir, mode: "replay" }), { system: `${long}Be verbose.` })).json();
+    assert.match(error.message, /system: \.\.\."[^"]*brief\." -> \.\.\."[^"]*verbose\."/);
+  } finally {
+    console.error = original;
+  }
+});
+
 test("error responses are passed through but not recorded by default", async () => {
   const dir = tempDir();
   const real = fakeFetch(() => Response.json({ error: "bad key" }, { status: 401 }));

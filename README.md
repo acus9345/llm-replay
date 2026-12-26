@@ -129,7 +129,7 @@ One readable JSON file per request, named `<host_path>-<hash>.json`:
 }
 ```
 
-Streamed responses store `chunks: [{ "delay": 312, "text": "data: ...\n\n" }]` instead of `body`.
+Streamed responses store `chunks: [{ "delay": 312, "text": "data: ...\n\n" }]` instead of `body`. Text that isn't JSON is stored as `text`, and anything else, such as audio, as `base64`.
 
 ## Build from source
 

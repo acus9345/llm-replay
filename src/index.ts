@@ -39,6 +39,8 @@ interface Recording {
     headers: Record<string, string>;
     body?: unknown;
     text?: string;
+    /** A body that isn't text, such as audio. */
+    base64?: string;
     chunks?: Chunk[];
   };
 }
@@ -74,7 +76,7 @@ export function tapeFetch(options: TapeOptions | string): typeof fetch {
     const request = new Request(input, init);
     const method = request.method.toUpperCase();
     const url = redactUrl(request.url, redact);
-    const body = parseBody(redact(await request.clone().text()));
+    const body = parseBody(await requestText(request, input, init), redact);
     const key = requestKey(method, url, body);
     const file = join(opts.dir, `${slug(url)}-${key}.json`);
 
@@ -85,8 +87,8 @@ export function tapeFetch(options: TapeOptions | string): typeof fetch {
     }
 
     const started = performance.now();
-    // A stream body can only be read once, and the Request above already owns it.
-    const res = init?.body instanceof ReadableStream ? await realFetch(request) : await realFetch(input, init);
+    // A Request or a stream body can only be read once, and the Request above already owns it.
+    const res = input instanceof Request || isStream(init?.body) ? await realFetch(request) : await realFetch(input, init);
     if (!res.ok && !opts.recordErrors) return res;
 
     const save = (response: Partial<Recording["response"]>) => {
@@ -101,7 +103,7 @@ export function tapeFetch(options: TapeOptions | string): typeof fetch {
         },
       };
       mkdirSync(opts.dir, { recursive: true });
-      writeFileSync(file, redact(JSON.stringify(recording, null, 2)) + "\n");
+      writeFileSync(file, redact(JSON.stringify(redactStrings(recording, redact), null, 2)) + "\n");
     };
 
     const type = res.headers.get("content-type") ?? "";
@@ -109,10 +111,11 @@ export function tapeFetch(options: TapeOptions | string): typeof fetch {
       return recordStream(res, started, (chunks) => save({ chunks }));
     }
 
-    const text = await res.text();
-    const json = /json/i.test(type) ? tryParse(text) : undefined;
-    save(json === undefined ? { text } : { body: json });
-    return new Response(nullBodyStatus(res.status) ? null : text, {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    const text = decodeText(bytes);
+    const json = text !== undefined && /json/i.test(type) ? tryParse(text) : undefined;
+    save(json !== undefined ? { body: json } : text !== undefined ? { text } : { base64: Buffer.from(bytes).toString("base64") });
+    return new Response(nullBodyStatus(res.status) ? null : bytes, {
       status: res.status,
       statusText: res.statusText,
       headers: cleanHeaders(res.headers),
@@ -163,7 +166,7 @@ function makeRedactor(extra: (string | RegExp)[]): (text: string) => string {
   const literals = [
     ...extra.filter((s): s is string => typeof s === "string"),
     ...SECRET_ENV.map((name) => process.env[name]).filter((v): v is string => !!v && v.length >= 8),
-  ];
+  ].flatMap((literal) => [literal, JSON.stringify(literal).slice(1, -1)]); // as it is, and as it looks inside JSON text
   const patterns = [...SECRET_PATTERNS, ...extra.filter((s): s is RegExp => s instanceof RegExp)];
   return (text) => {
     for (const literal of literals) text = text.split(literal).join(REDACTED);
@@ -174,6 +177,36 @@ function makeRedactor(extra: (string | RegExp)[]): (text: string) => string {
   };
 }
 
+/** Redacts each string on its own, so a pattern like /internal-\S+/ can't run past a closing quote. */
+function redactStrings(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactStrings(item, redact));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [redact(k), redactStrings(v, redact)]));
+  }
+  return value;
+}
+
+/** The request body as text, with the random boundary fetch puts in a FormData body replaced by a fixed one. */
+async function requestText(request: Request, input: RequestInfo | URL, init?: RequestInit): Promise<string> {
+  const text = await request.clone().text();
+  if (!(input instanceof Request) && !(init?.body instanceof FormData)) return text;
+  const boundary = /^multipart\/.*?boundary="?([^";]+)/i.exec(request.headers.get("content-type") ?? "")?.[1];
+  return boundary ? text.replaceAll(boundary, "llm-replay-boundary") : text;
+}
+
+function isStream(body: unknown): boolean {
+  return typeof body === "object" && body !== null && Symbol.asyncIterator in body;
+}
+
+function decodeText(bytes: Uint8Array): string | undefined {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
 function redactUrl(raw: string, redact: (text: string) => string): string {
   const url = new URL(raw);
   for (const name of [...url.searchParams.keys()]) {
@@ -182,10 +215,14 @@ function redactUrl(raw: string, redact: (text: string) => string): string {
   return redact(url.toString());
 }
 
-function parseBody(text: string): unknown {
+function parseBody(text: string, redact: (text: string) => string): unknown {
   if (text === "") return null;
   const json = tryParse(text);
-  return json === undefined ? text : json;
+  if (json === undefined) return redact(text);
+  // The second pass over the JSON text catches patterns that span a key and its value.
+  const clean = redact(JSON.stringify(redactStrings(json, redact)));
+  const parsed = tryParse(clean);
+  return parsed === undefined ? clean : parsed;
 }
 
 function tryParse(text: string): unknown {
@@ -262,9 +299,10 @@ function recordStream(res: Response, started: number, save: (chunks: Chunk[]) =>
 }
 
 function replay(recording: Recording, timing: "instant" | "realistic"): Response {
-  const { status, statusText, headers, body, text, chunks } = recording.response;
+  const { status, statusText, headers, body, text, base64, chunks } = recording.response;
   const init = { status, statusText, headers: { ...headers, "x-llm-replay": "replay" } };
   if (nullBodyStatus(status)) return new Response(null, init);
+  if (base64 !== undefined) return new Response(Buffer.from(base64, "base64"), init);
   if (!chunks) return new Response(text ?? JSON.stringify(body), init);
 
   const encoder = new TextEncoder();
@@ -339,7 +377,17 @@ function diff(recorded: unknown, current: unknown, path: string, out: string[]):
     }
     return;
   }
-  out.push(`${path || "(body)"}: ${show(recorded)} -> ${show(current)}`);
+  const from = typeof recorded === "string" && typeof current === "string" ? firstDifference(recorded, current) : 0;
+  // Two long strings can look the same up to where they're cut, so start close to the change.
+  const skip = from > 40 ? from - 20 : 0;
+  const part = (value: unknown) => (skip > 0 ? `...${show((value as string).slice(skip))}` : show(value));
+  out.push(`${path || "(body)"}: ${part(recorded)} -> ${part(current)}`);
+}
+
+function firstDifference(a: string, b: string): number {
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return i;
 }
 
 function show(value: unknown): string {
