@@ -1,6 +1,6 @@
 {
   "name": "llm-replay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Record and replay LLM API calls in tests, like VCR but built for model APIs. Zero dependencies.",
   "license": "MIT",
   "author": "acus9345 <acus9345@gmail.com>",
